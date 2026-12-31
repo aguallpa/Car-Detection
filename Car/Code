@@ -1,0 +1,448 @@
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Preferences.h>
+
+// ================= SETTINGS =================
+
+constexpr uint8_t CHANNEL = 1;
+constexpr int LIMIT = 10;
+
+// ================= TIMING SETTINGS =================
+
+constexpr uint32_t HEARTBEAT_MS = 50;
+constexpr uint32_t DISCOVERY_MS = 250;
+constexpr uint32_t DISPLAY_MS = 100;
+constexpr uint32_t LOOP_MS = 1;
+
+// ================= GLOBAL VARIABLES =================
+
+Preferences prefs;
+
+QueueHandle_t inbox;
+
+uint8_t self[6];
+
+uint8_t broadcastMac[6] = {
+  0xFF, 0xFF, 0xFF,
+  0xFF, 0xFF, 0xFF
+};
+
+uint32_t sent = 0;
+uint32_t shown = 0;
+uint32_t packetCount = 0;
+
+String line;
+
+// ================= DATA STRUCTURES =================
+
+struct Message {
+
+  uint8_t magic[3];
+  uint8_t type;
+  uint8_t id;
+  uint8_t target[6];
+};
+
+struct Event {
+
+  Message msg;
+  uint8_t from[6];
+  int rssi;
+};
+
+struct Binding {
+
+  uint8_t mac[6];
+  uint8_t id;
+};
+
+Binding home = {};
+
+// ================= ERROR HANDLING =================
+
+void fail(const char *reason) {
+
+  Serial.println(reason);
+
+  delay(2500);
+
+  ESP.restart();
+}
+
+// ================= RECEIVE DATA =================
+
+void receive(const esp_now_recv_info_t *info,
+             const uint8_t *data,
+             int len) {
+
+  if (len != sizeof(Message) ||
+      memcmp(data, "CD2", 3)) {
+
+    return;
+  }
+
+  Event e{};
+
+  memcpy(&e.msg, data, len);
+
+  memcpy(e.from, info->src_addr, 6);
+
+  e.rssi = info->rx_ctrl->rssi;
+
+  xQueueSend(inbox, &e, 0);
+}
+
+// ================= ADD ESP-NOW PEER =================
+
+void addPeer(const uint8_t *mac) {
+
+  if (esp_now_is_peer_exist(mac)) {
+
+    return;
+  }
+
+  esp_now_peer_info_t peer{};
+
+  memcpy(peer.peer_addr, mac, 6);
+
+  peer.channel = CHANNEL;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
+
+  if (esp_now_add_peer(&peer) != ESP_OK) {
+
+    fail("Cannot add peer");
+  }
+}
+
+// ================= TRANSMIT DATA =================
+
+void transmit(uint8_t kind,
+              uint8_t id,
+              const uint8_t *dest) {
+
+  Message m = {
+    {'C', 'D', '2'},
+    kind,
+    id,
+    {}
+  };
+
+  memcpy(m.target, dest, 6);
+
+  esp_err_t result = esp_now_send(
+    dest,
+    (uint8_t*)&m,
+    sizeof(m)
+  );
+
+  if (result == ESP_OK) {
+
+    packetCount++;
+
+  } else {
+
+    Serial.println("Radio send failed");
+  }
+}
+
+// ================= AUTO PAIRING =================
+
+void handleEvent(const Event &e) {
+
+  const Message &m = e.msg;
+
+  if (home.id ||
+      m.type != 'A' ||
+      memcmp(m.target, self, 6) ||
+      !m.id ||
+      m.id > LIMIT) {
+
+    return;
+  }
+
+  Binding b{};
+
+  memcpy(b.mac, e.from, 6);
+
+  b.id = m.id;
+
+  if (prefs.putBytes(
+        "home",
+        &b,
+        sizeof(b)) != sizeof(b)) {
+
+    Serial.println("Failed to save pairing");
+
+    return;
+  }
+
+  home = b;
+
+  addPeer(home.mac);
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("PAIRING SUCCESSFUL");
+
+  Serial.printf(
+    "Assigned Vehicle ID: %03u\n",
+    home.id
+  );
+
+  Serial.printf(
+    "House MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
+    home.mac[0],
+    home.mac[1],
+    home.mac[2],
+    home.mac[3],
+    home.mac[4],
+    home.mac[5]
+  );
+
+  Serial.println("================================");
+
+  // Send first heartbeat immediately
+
+  transmit('H', home.id, home.mac);
+
+  sent = millis();
+}
+
+// ================= LIVE DISPLAY =================
+
+void report() {
+
+  if (home.id) {
+
+    Serial.printf(
+      "Car %03u | PAIRED | Heartbeat: %lu ms | Queued: %lu\n",
+      home.id,
+      (unsigned long)HEARTBEAT_MS,
+      (unsigned long)packetCount
+    );
+
+  } else {
+
+    Serial.println(
+      "UNPAIRED | Searching for house..."
+    );
+  }
+}
+
+// ================= SERIAL COMMANDS =================
+
+void command(String cmd) {
+
+  cmd.trim();
+
+  if (cmd == "LIST") {
+
+    Serial.println();
+    Serial.println("================================");
+
+    Serial.print("Car MAC: ");
+
+    Serial.println(WiFi.macAddress());
+
+    if (home.id) {
+
+      Serial.printf(
+        "Vehicle ID: %03u\n",
+        home.id
+      );
+
+      Serial.printf(
+        "House MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
+        home.mac[0],
+        home.mac[1],
+        home.mac[2],
+        home.mac[3],
+        home.mac[4],
+        home.mac[5]
+      );
+
+    } else {
+
+      Serial.println("Vehicle is unpaired");
+    }
+
+    Serial.println("================================");
+
+    return;
+  }
+
+  if (cmd == "UNPAIR") {
+
+    if (home.id && prefs.remove("home")) {
+
+      esp_now_del_peer(home.mac);
+
+      home = Binding{};
+
+      packetCount = 0;
+
+      Serial.println("Pairing cleared");
+
+      Serial.println("Searching for new house...");
+    }
+
+    return;
+  }
+
+  Serial.println("Commands: LIST or UNPAIR");
+}
+
+// ================= SETUP =================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  inbox = xQueueCreate(24, sizeof(Event));
+
+  if (!inbox ||
+      !prefs.begin("cdcar", false)) {
+
+    fail("Storage or queue error");
+  }
+
+  if (!WiFi.mode(WIFI_STA) ||
+
+      esp_wifi_set_channel(
+        CHANNEL,
+        WIFI_SECOND_CHAN_NONE) != ESP_OK ||
+
+      esp_wifi_get_mac(
+        WIFI_IF_STA,
+        self) != ESP_OK ||
+
+      esp_now_init() != ESP_OK ||
+
+      esp_now_register_recv_cb(
+        receive) != ESP_OK) {
+
+    fail("Radio initialization failed");
+  }
+
+  // Register broadcast address
+
+  addPeer(broadcastMac);
+
+  // Restore saved house information
+
+  if (prefs.isKey("home")) {
+
+    if (prefs.getBytes(
+          "home",
+          &home,
+          sizeof(home)) != sizeof(home)) {
+
+      fail("Cannot load saved pairing");
+    }
+
+    addPeer(home.mac);
+  }
+
+  Serial.println();
+  Serial.println("CAR TRANSMITTER READY");
+
+  Serial.print("Car MAC: ");
+
+  Serial.println(WiFi.macAddress());
+
+  // Transmit immediately after initialization
+
+  if (home.id) {
+
+    transmit('H', home.id, home.mac);
+
+  } else {
+
+    transmit('D', 0, broadcastMac);
+  }
+
+  sent = millis();
+
+  report();
+}
+
+// ================= MAIN LOOP =================
+
+void loop() {
+
+  // Read serial commands
+
+  while (Serial.available()) {
+
+    char c = Serial.read();
+
+    if (c == '\n' || c == '\r') {
+
+      if (line.length()) {
+
+        command(line);
+      }
+
+      line = "";
+
+    } else if (line.length() < 64) {
+
+      line += c;
+    }
+  }
+
+  // Process pairing responses
+
+  Event e;
+
+  for (int n = 0;
+       n < 24 &&
+       xQueueReceive(inbox, &e, 0) == pdTRUE;
+       n++) {
+
+    handleEvent(e);
+  }
+
+  // Determine transmission interval
+
+  uint32_t interval = home.id
+                      ? HEARTBEAT_MS
+                      : DISCOVERY_MS;
+
+  // Transmit heartbeat or discovery request
+
+  if (millis() - sent >= interval) {
+
+    sent = millis();
+
+    if (home.id) {
+
+      transmit(
+        'H',
+        home.id,
+        home.mac
+      );
+
+    } else {
+
+      transmit(
+        'D',
+        0,
+        broadcastMac
+      );
+    }
+  }
+
+  // Live serial display
+
+  if (millis() - shown >= DISPLAY_MS) {
+
+    shown = millis();
+
+    report();
+  }
+
+  delay(LOOP_MS);
+}
